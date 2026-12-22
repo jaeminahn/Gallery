@@ -63,7 +63,7 @@ create table if not exists public.sync_state (
   last_request_at timestamptz,
   cancel_log_no text,
   api_key_ciphertext text,
-  model text not null default 'gpt-4o-mini',
+  model text not null default 'gpt-6-luna',
   post_status text not null default 'draft' check (post_status in ('draft','publish')),
   updated_at timestamptz not null default now()
 );

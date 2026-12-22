@@ -3,6 +3,7 @@ import { requireAdmin, serviceDb, sessionDb } from "@/lib/supabase";
 import { encrypt } from "@/lib/crypto";
 import { fetchListPage, fetchRemotePost, fetchRssThumbnails, MAX_PAGES, NaverError, PAGE_SIZE, sourceUrl, sanitizeContent } from "@/lib/naver";
 import { rewriteWithAi } from "@/lib/rewrite";
+import { resolveRewriteModel } from "@/lib/rewrite-models";
 import type { QueueItem } from "@/lib/types";
 import { persistPostImages } from "@/lib/post-images";
 export const runtime="nodejs";
@@ -18,7 +19,7 @@ async function postStatusUpdate(db: ReturnType<typeof serviceDb>, id:string, sta
   const {error}=await db.from("posts").update({...updates,status,updated_at:new Date().toISOString()}).eq("id",id);
   if(error) throw error;
 }
-async function state() { const {data,error}=await serviceDb().from("sync_state").select("*").eq("id",1).single(); if(error) throw error; return data; }
+async function state() { const {data,error}=await serviceDb().from("sync_state").select("*").eq("id",1).single(); if(error) throw error; return {...data,model:resolveRewriteModel(data.model)}; }
 async function snapshot() {
   const db=serviceDb();
   const [s,remote,queue,posts]=await Promise.all([state(),db.from("remote_posts").select("*").order("list_page").order("list_position").limit(3000),db.from("sync_queue").select("*").order("created_at"),db.from("posts").select("id,log_no,slug,title,status,published_at").limit(3000)]);
@@ -44,7 +45,18 @@ export async function POST(req:NextRequest,{params}:{params:Promise<{action:stri
       try { const result=await fetchListPage(page,s.last_request_at?new Date(s.last_request_at).getTime():0); const thumbs=page===1?await fetchRssThumbnails().catch(()=>({} as Record<string,string>)):{} as Record<string,string>; if(result.posts.length) { const {error}=await db.from("remote_posts").upsert(result.posts.map((p,index)=>({log_no:p.log_no,title:p.title,posted_at:p.date,thumbnail:thumbs[p.log_no]||p.thumbnail,list_page:page,list_position:index,updated_at:new Date().toISOString()})),{onConflict:"log_no"}); if(error) throw error; } const complete=result.posts.length<PAGE_SIZE||page>=MAX_PAGES; await db.from("sync_state").update({next_page:page+1,complete,last_request_at:new Date(result.requestedAt).toISOString()}).eq("id",1).eq("next_page",page); return NextResponse.json({page,complete,total:(await db.from("remote_posts").select("log_no",{count:"exact",head:true})).count||0}); }
       catch(error) { if(error instanceof NaverError&&error.code==="blocked") await db.from("sync_state").update({paused_until:new Date(Date.now()+30*60000).toISOString()}).eq("id",1); throw error; }
     }
-    if(action==="settings") { if((await db.from("sync_queue").select("id",{count:"exact",head:true}).in("status",["pending","processing","cancelling"])).count) throw new Error("AI 작성 중에는 설정을 변경할 수 없습니다."); const models=["gpt-4o-mini","gpt-4o","gpt-4.1-mini","gpt-4.1","gpt-5-mini","gpt-5"]; const update:Record<string,unknown>={model:models.includes(body.model)?body.model:"gpt-4o-mini",post_status:body.post_status==="publish"?"publish":"draft"}; if(body.api_key==="--delete--") update.api_key_ciphertext=null; else if(typeof body.api_key==="string"&&body.api_key.trim()) update.api_key_ciphertext=encrypt(body.api_key.trim()); const {error}=await db.from("sync_state").update(update).eq("id",1); if(error) throw error; return NextResponse.json(await snapshot()); }
+    if(action==="settings") {
+      if((await db.from("sync_queue").select("id",{count:"exact",head:true}).in("status",["pending","processing","cancelling"])).count) throw new Error("AI 작성 중에는 설정을 변경할 수 없습니다.");
+      const update:Record<string,unknown>={
+        model:resolveRewriteModel(body.model),
+        post_status:body.post_status==="publish"?"publish":"draft"
+      };
+      if(body.api_key==="--delete--") update.api_key_ciphertext=null;
+      else if(typeof body.api_key==="string"&&body.api_key.trim()) update.api_key_ciphertext=encrypt(body.api_key.trim());
+      const {error}=await db.from("sync_state").update(update).eq("id",1);
+      if(error) throw error;
+      return NextResponse.json(await snapshot());
+    }
     if(action==="enqueue") { const ids:string[]=[...new Set<string>((Array.isArray(body.log_nos)?body.log_nos:[]).map((v:unknown)=>String(v).replace(/\D/g,"")))].filter(v=>/^\d{8,20}$/.test(v)); if(!ids.length) throw new Error("동기화할 글을 한 개 이상 선택해 주세요."); const s=await state(); if(!s.api_key_ciphertext) throw new Error("OpenAI API 키를 먼저 저장해 주세요."); if(s.paused_until&&new Date(s.paused_until).getTime()>Date.now()) throw new Error("네이버가 요청을 일시 제한한 상태입니다."); const {count:active}=await db.from("sync_queue").select("id",{count:"exact",head:true}).in("status",["pending","processing","cancelling"]); if(active) throw new Error("이미 AI 작성이 진행 중입니다."); const {error}=await db.from("sync_queue").upsert(ids.map(log_no=>({log_no,status:"pending",attempts:0,error:null,started_at:null})),{onConflict:"log_no"}); if(error) throw error; return NextResponse.json(await snapshot()); }
     if(action==="cancel") { const {data:active}=await db.from("sync_queue").select("log_no").eq("status","processing").maybeSingle(); await db.from("sync_queue").delete().eq("status","pending"); if(active) { await db.from("sync_state").update({cancel_log_no:active.log_no}).eq("id",1); await db.from("sync_queue").update({status:"cancelling"}).eq("log_no",active.log_no); } return NextResponse.json({status:active?"cancelling":"cancelled",message:active?"취소 요청을 받았습니다. 현재 AI 응답이 끝나면 글을 저장하지 않고 중단합니다.":"대기 중인 자동 작성 작업을 취소했습니다."}); }
     if(action==="retry") { const log_no=String(body.log_no||""); if(!/^\d{8,20}$/.test(log_no)) throw new Error("올바르지 않은 글 번호입니다."); if(body.remove) await db.from("sync_queue").delete().eq("log_no",log_no).eq("status","failed"); else { if(!(await state()).api_key_ciphertext) throw new Error("OpenAI API 키를 먼저 저장해 주세요."); const {count:active}=await db.from("sync_queue").select("id",{count:"exact",head:true}).in("status",["pending","processing","cancelling"]); if(active) throw new Error("이미 AI 작성이 진행 중입니다."); const {error}=await db.from("sync_queue").update({status:"pending",attempts:0,error:null,started_at:null}).eq("log_no",log_no).eq("status","failed"); if(error) throw error; } return NextResponse.json(await snapshot()); }
